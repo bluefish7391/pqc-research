@@ -4,6 +4,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 source "${SCRIPT_DIR}/check_containers.sh"
 source "${SCRIPT_DIR}/helpers.sh"
+source "${SCRIPT_DIR}/disable_offload.sh"
 
 render_nginx_conf() {
   local kem_value="$1"
@@ -83,6 +84,12 @@ start_up_containers() {
 
   # TODO: Add healthcheck for locust container and wait for container to be healthy
   docker compose up -d oqs-locust
+
+  if ! disable_all_nic_offloading; then
+    log "ERROR: failed to disable NIC offloading for KEM group ${kem_label} (${kem_value})."
+    teardown
+    return 1
+  fi
 
   set_up_routing
 

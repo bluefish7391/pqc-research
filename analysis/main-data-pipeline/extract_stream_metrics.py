@@ -583,11 +583,13 @@ def compute_hello_packet_spans(packets_df: pd.DataFrame, markers_df: pd.DataFram
 
     in_clienthello_window = (
         (df["ip.src"] != server_ip)
+        & (df["tcp.len"] > 0)
         & (df["frame.time_epoch"] > df["tcp_handshake_complete_time"])
         & (df["frame.time_epoch"] <= df["clienthello_time"])
     )
     in_serverhello_window = (
         (df["ip.src"] == server_ip)
+        & (df["tcp.len"] > 0)
         & (df["frame.time_epoch"] > df["clienthello_time"])
         & (df["frame.time_epoch"] <= df["serverhello_time"])
     )
