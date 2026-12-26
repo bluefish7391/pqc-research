@@ -3,7 +3,7 @@
 compute_cell_cv.py
 
 For a directory produced by reorg_by_cell.py (cell-first layout, one
-combined_metrics.csv per repetition), compute the coefficient of variation
+pcap_stream_metrics.csv per repetition), compute the coefficient of variation
 (CV = stddev/mean) of P50/P95/P99 handshake latency *across repetitions*,
 for each cell, and the number of repetitions recommended by a power
 analysis on the worst-case CV.
@@ -13,39 +13,42 @@ Expected input layout (as produced by reorg_by_cell.py):
     BY_CELL_DIR/
       <cell_name>/
         rep_<N>/
-          combined_metrics.csv
-          master_keylog.log
+          pcap_stream_metrics.csv
+          (other files written by reorg_by_cell.py are ignored here)
         ...
       ...
 
 Per-(cell, rep) processing:
-  1. Load combined_metrics.csv (one row per Locust request, already joined
-     with per-TCP-stream packet-capture markers by combine_trial_data.py).
-  2. Latency is the "stream span": pcap_duration_s (= last_pkt_time -
+  1. Load pcap_stream_metrics.csv (one row per TCP stream seen in the packet
+     capture, as written by extract_stream_metrics.py). This file is NOT
+     joined against Locust's per-request CSVs, so there is no per-request
+     success/failure flag available here -- see step 4 for how "completed"
+     is decided from packet-capture evidence alone.
+  2. Latency is the "stream span": stream_span_ms (= last_pkt_time -
      first_pkt_time, i.e. the packet-capture-derived duration of that
-     request's TCP stream) converted to milliseconds. This is used instead
+     TCP stream, already in milliseconds). This is used instead
      of the Locust-recorded response_time_ms because response_time_ms
      includes openssl-subprocess spawn overhead on top of the actual
      network/handshake time (see research_plan_2.md, "Subprocess-based
      client" limitation).
   3. Determine t_start (min first_pkt_time) and t_end (max last_pkt_time)
-     across all MATCHED rows (successes + failures) -- matching the
-     "trial-activity-based, not success-only" boundary philosophy of the
-     original pilot-CV script, but bounded to what the packet capture
-     actually saw, since first_pkt_time/last_pkt_time only exist for rows
-     that joined to a TCP stream. first_pkt_time/last_pkt_time are epoch
-     seconds (floats), NOT nanoseconds -- WARMUP_SEC/COOLDOWN_SEC are
-     added/subtracted directly, with no *1e9 conversion.
+     across ALL streams that have packet timestamps (completed + incomplete)
+     -- matching the "trial-activity-based, not success-only" boundary
+     philosophy of the original pilot-CV script. first_pkt_time/last_pkt_time
+     are epoch seconds (floats), NOT nanoseconds -- WARMUP_SEC/COOLDOWN_SEC
+     are added/subtracted directly, with no *1e9 conversion.
   4. Keep rows where:
-       - success == "False"   (NOTE: this column is inverted in the source
-         data -- "False" means the request actually succeeded, see
-         locustfile.py's log_request_to_csv, which writes
-         `exception is not None` into the success field. This column is
-         carried through unchanged by combine_trial_data.py.)
-       - matched == True, and first_pkt_time/last_pkt_time/pcap_duration_s
-         are all present (a completed request that never joined to a pcap
-         stream has no stream-span latency to compute -- these are counted
-         separately as "unmatched" rather than silently dropped)
+       - the stream "completed": phase_available is True (the client's GET
+         request was decrypted, so the TLS handshake finished) AND
+         first_response_pkt_time is present (the server sent response
+         data after that GET). Streams that fail this test (e.g. resets,
+         handshake failures, a GET lost to a TCP reassembly gap) are counted
+         separately as "incomplete" rather than silently dropped.
+         NOTE: this is a packet-level proxy for the old success flag. It
+         cannot see application-level failures (e.g. a non-200 status or a
+         Locust-side timeout on a stream that did finish on the wire).
+         Failure rate is computed separately from the Locust side.
+       - stream_span_ms, first_pkt_time and last_pkt_time are all present
        - first_pkt_time >= t_start + WARMUP_SEC
        - last_pkt_time  <= t_end   - COOLDOWN_SEC
   5. Sort by first_pkt_time; if fewer than ANALYSIS_HANDSHAKE_TARGET rows
@@ -70,7 +73,8 @@ Outputs (written as siblings of <by_cell_dir> by default):
     <by_cell_dir_name>_cv_results.csv   -- one row per cell: avg_p50_ms,
                                             avg_p95_ms, avg_p99_ms, their
                                             CVs, and recommended_repetitions
-    <by_cell_dir_name>_cv_warnings.log  -- one line per (cell, rep) that
+    <by_cell_dir_name>_cv_results_warnings.log
+                                        -- one line per (cell, rep) that
                                             fell short of
                                             ANALYSIS_HANDSHAKE_TARGET
                                             eligible handshakes, plus any
@@ -92,9 +96,16 @@ from pathlib import Path
 WARMUP_SEC = 10          # seconds after trial start to discard (pcap-time)
 COOLDOWN_SEC = 10        # seconds before trial end to discard (pcap-time)
 ANALYSIS_HANDSHAKE_TARGET = 10_000  # handshakes used for percentile analysis
-PERCENTILES = (("p50", 50.0), ("p95", 95.0), ("p99", 99.0))
+PERCENTILES = (("p50", 50.0), ("p90", 90.0), ("p95", 95.0))
 REP_DIR_RE = re.compile(r"^rep_(?P<num>\d+)$")
-REQUIRED_COLUMNS = {"success", "matched", "first_pkt_time", "last_pkt_time", "pcap_duration_s"}
+METRICS_FILENAME = "pcap_stream_metrics.csv"
+REQUIRED_COLUMNS = {
+    "phase_available",
+    "first_pkt_time",
+    "last_pkt_time",
+    "stream_span_ms",
+    "first_response_pkt_time",
+}
 RELATIVE_EFFECT_SIZE = 0.10  # detectable mean shift as a fraction of baseline mean
 ALPHA = 0.0167
 POWER = 0.90
@@ -179,11 +190,11 @@ def parse_float(value):
 
 def load_rep_rows(rep_dir: Path):
     """
-    Loads combined_metrics.csv for one (cell, rep) and returns a list of
+    Loads pcap_stream_metrics.csv for one (cell, rep) and returns a list of
     dicts with the fields needed for filtering/latency, or None if the
     file is missing entirely (treated as a failed/incomplete trial).
     """
-    csv_path = rep_dir / "combined_metrics.csv"
+    csv_path = rep_dir / METRICS_FILENAME
     if not csv_path.is_file():
         return None
 
@@ -194,16 +205,16 @@ def load_rep_rows(rep_dir: Path):
         if missing:
             sys.exit(
                 f"ERROR: {csv_path} is missing required column(s): {sorted(missing)}. "
-                f"Was this file produced by combine_trial_data.py?"
+                f"Was this file produced by extract_stream_metrics.py?"
             )
         for row in reader:
             rows.append(
                 {
-                    "success": row.get("success", ""),
-                    "matched": row.get("matched", "").strip().lower() == "true",
+                    "phase_available": row.get("phase_available", "").strip().lower() == "true",
                     "first_pkt_time": parse_float(row.get("first_pkt_time")),
                     "last_pkt_time": parse_float(row.get("last_pkt_time")),
-                    "pcap_duration_s": parse_float(row.get("pcap_duration_s")),
+                    "first_response_pkt_time": parse_float(row.get("first_response_pkt_time")),
+                    "stream_span_ms": parse_float(row.get("stream_span_ms")),
                 }
             )
     return rows
@@ -211,16 +222,16 @@ def load_rep_rows(rep_dir: Path):
 
 def compute_trial_percentiles(rows, percentile_specs):
     """
-    Applies the matched/success/warm-up/cooldown filtering described in the
+    Applies the completed/warm-up/cooldown filtering described in the
     module docstring and returns requested percentiles in ms, or None if no
     eligible rows remain.
 
-    Also returns a breakdown of counts for warning purposes: completed_count,
-    unmatched_count, warm_count, eligible_count, and cooldown_count.
+    Also returns a breakdown of counts for warning purposes: total_streams,
+    incomplete_count, warm_count, eligible_count, and cooldown_count.
     """
     zero_counts = {
-        "completed_count": 0,
-        "unmatched_count": 0,
+        "total_streams": 0,
+        "incomplete_count": 0,
         "warm_count": 0,
         "eligible_count": 0,
         "cooldown_count": 0,
@@ -231,20 +242,24 @@ def compute_trial_percentiles(rows, percentile_specs):
 
     def has_stream_data(r):
         return (
-            r["matched"]
-            and r["first_pkt_time"] is not None
+            r["first_pkt_time"] is not None
             and r["last_pkt_time"] is not None
-            and r["pcap_duration_s"] is not None
+            and r["stream_span_ms"] is not None
         )
 
-    # Trial-boundary reference points: all rows (success + failure) that
-    # actually joined to a pcap stream. Rows that never matched a stream
-    # can't contribute a boundary, since they have no packet timestamps.
+    def is_completed(r):
+        # Packet-level proxy for "the request succeeded": the GET was
+        # decrypted (handshake finished) and the server sent response data
+        # after it.
+        return r["phase_available"] and r["first_response_pkt_time"] is not None
+
+    # Trial-boundary reference points: all streams (completed + incomplete)
+    # that have packet timestamps.
     boundary_rows = [r for r in rows if has_stream_data(r)]
     if not boundary_rows:
         counts = dict(zero_counts)
-        counts["completed_count"] = sum(1 for r in rows if r["success"] == "False")
-        counts["unmatched_count"] = counts["completed_count"]
+        counts["total_streams"] = len(rows)
+        counts["incomplete_count"] = len(rows)
         return None, counts
 
     t_start = min(r["first_pkt_time"] for r in boundary_rows)
@@ -252,22 +267,21 @@ def compute_trial_percentiles(rows, percentile_specs):
     warmup_cutoff = t_start + WARMUP_SEC
     cooldown_cutoff = t_end - COOLDOWN_SEC
 
-    completed = [r for r in rows if r["success"] == "False"]
-    completed_matched = [r for r in completed if has_stream_data(r)]
-    unmatched_count = len(completed) - len(completed_matched)
+    completed = [r for r in boundary_rows if is_completed(r)]
+    incomplete_count = len(rows) - len(completed)
 
-    warm = [r for r in completed_matched if r["first_pkt_time"] < warmup_cutoff]
-    cooldown = [r for r in completed_matched if r["last_pkt_time"] > cooldown_cutoff]
+    warm = [r for r in completed if r["first_pkt_time"] < warmup_cutoff]
+    cooldown = [r for r in completed if r["last_pkt_time"] > cooldown_cutoff]
     eligible = [
         r
-        for r in completed_matched
+        for r in completed
         if r["first_pkt_time"] >= warmup_cutoff and r["last_pkt_time"] <= cooldown_cutoff
     ]
     eligible.sort(key=lambda r: r["first_pkt_time"])
 
     counts = {
-        "completed_count": len(completed),
-        "unmatched_count": unmatched_count,
+        "total_streams": len(rows),
+        "incomplete_count": incomplete_count,
         "warm_count": len(warm),
         "eligible_count": len(eligible),
         "cooldown_count": len(cooldown),
@@ -281,7 +295,7 @@ def compute_trial_percentiles(rows, percentile_specs):
         if counts["eligible_count"] >= ANALYSIS_HANDSHAKE_TARGET
         else eligible
     )
-    latencies_ms = [r["pcap_duration_s"] * 1000.0 for r in window]
+    latencies_ms = [r["stream_span_ms"] for r in window]
 
     result = {label: percentile(latencies_ms, pct) for label, pct in percentile_specs}
     return result, counts
@@ -422,8 +436,8 @@ def main():
     per_cell_percentiles = {cell: {p: [] for p in percentile_labels} for cell in cell_names}
     shortfall_warnings = []  # (cell_name, rep_label, counts)
     zero_counts = {
-        "completed_count": 0,
-        "unmatched_count": 0,
+        "total_streams": 0,
+        "incomplete_count": 0,
         "warm_count": 0,
         "eligible_count": 0,
         "cooldown_count": 0,
@@ -456,12 +470,12 @@ def main():
             f.write(
                 f"(cell, rep) combinations falling short of ANALYSIS_HANDSHAKE_TARGET="
                 f"{ANALYSIS_HANDSHAKE_TARGET} eligible handshakes (after warmup={WARMUP_SEC}s, "
-                f"cooldown={COOLDOWN_SEC}s, success-only + matched-only filter):\n"
+                f"cooldown={COOLDOWN_SEC}s, completed-stream-only filter):\n"
             )
             for cell_name, rep_label, counts in shortfall_warnings:
                 f.write(
-                    f"  {cell_name} / {rep_label}: completed={counts['completed_count']}, "
-                    f"unmatched={counts['unmatched_count']}, warm_period={counts['warm_count']}, "
+                    f"  {cell_name} / {rep_label}: total_streams={counts['total_streams']}, "
+                    f"incomplete={counts['incomplete_count']}, warm_period={counts['warm_count']}, "
                     f"eligible={counts['eligible_count']}, cooldown_period={counts['cooldown_count']}\n"
                 )
         if any("differing repetition" in line for line in log_lines):
